@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>Codex Pocket</title>
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Codex" />
+    <link rel="apple-touch-icon" href="/icon.png" />
+    <link rel="icon" href="/icon.png" />
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/icons.js"></script>
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <button id="back" hidden aria-label="后退">
+        <i data-lucide="arrow-left"></i></button
+      ><img id="logo" src="/icon.png" width="38" height="38" alt="" />
+      <div>
+        <strong id="title">Codex Pocket</strong
+        ><small id="model">连接 Mac 中…</small>
+      </div>
+      <button id="reload" aria-label="刷新">
+        <i data-lucide="refresh-cw"></i></button
+      ><button id="create" aria-label="新建对话">
+        <i data-lucide="square-pen"></i>
+      </button>
+    </header>
+    <aside id="error" role="alert"></aside>
+    <main id="home">
+      <h1>会话</h1>
+      <label
+        ><i data-lucide="search"></i
+        ><input id="search" type="search" placeholder="搜索已加载的会话或项目"
+      /></label>
+      <nav>
+        <button class="chosen">全部</button><button>手机</button
+        ><button>进行中</button>
+        <a id="usage" hidden target="_blank" rel="noopener noreferrer">用量</a>
+      </nav>
+      <section id="rows"></section>
+      <button id="more" hidden>加载更多</button>
+    </main>
+    <main id="chat" hidden></main>
+    <footer hidden id="foot">
+      <div id="progress"></div>
+      <section id="approval"></section>
+      <section id="outbox" aria-label="待发消息" hidden></section>
+      <div id="queueNotice" role="status" hidden></div>
+      <div id="effortBar" hidden>
+        <small id="effortStatus" role="status"></small>
+        <label for="effort"
+          >思考强度
+          <select id="effort" aria-label="下一条消息的思考强度"></select>
+        </label>
+      </div>
+      <section id="attached" aria-label="已选附件" hidden></section>
+      <input id="picker" type="file" multiple hidden />
+      <form>
+        <button
+          type="button"
+          id="attach"
+          title="添加图片或文件"
+          aria-label="添加图片或文件"
+        >
+          <i data-lucide="paperclip"></i>
+        </button>
+        <textarea
+          id="input"
+          placeholder="发消息给 Codex"
+          rows="2"
+          maxlength="12000"
+        ></textarea>
+        <button id="steer" type="button" title="插话，补充到当前回复" hidden>
+          插话
+        </button>
+        <button id="send" aria-label="发送" title="发送">
+          <i data-lucide="arrow-up"></i></button
+        ><button type="button" id="stop" aria-label="停止" hidden>
+          <i data-lucide="square"></i>
+        </button>
+      </form>
+    </footer>
+  </body>
+</html>
