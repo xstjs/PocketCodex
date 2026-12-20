@@ -52,3 +52,11 @@ npm start
 会话页支持实时更新、队列提到首位、Goal 管理和项目输出文件下载。Goal 操作依赖 CLI 版本。下载仅适用于可识别的项目文件，链接会过期。只允许受信任的设备接入，避免在项目目录放置私密文件。
 
 可在本地 .env 中设置 POCKET_TRAINING_URL 和 POCKET_USAGE_URL。POCKET_WINDOWS_ORIGIN 指向独立部署且允许此来源的兼容 Windows 后端，POCKET_RELAY_ORIGIN 用于可选中继。两个来源只填写协议、主机及端口。所有链接会发给浏览器，不要包含凭据。更改后重启服务。
+
+## Windows 与手机问询
+
+Windows 后端同样使用 Node.js 与本机 Codex CLI。可在 PowerShell 中复制配置文件后执行 npm start。若同时使用 Mac 首页，在 Mac 的 .env 中填写 POCKET_WINDOWS_ORIGIN，在 Windows 的 .env 中填写 POCKET_UI_ORIGIN（Mac 首页来源）。两端都需配置相同的 POCKET_PHONE，且服务地址各自对应所在设备。配置只填写协议、主机、端口，不能带路径和密钥。Windows 的 HEIC 转换依赖外部工具，建议上传 PNG 或 JPEG。
+
+- 支持 RPK、ABP、Shortcut 等项目产物，原链接失效时会提示。下载链接有效期 24 小时，服务重启后请刷新。
+- 需要等待的工具问询直接提交选项或文字。异步问询通过普通消息或当前轮插话发送回答。桌面端独占的阻塞请求仍需在所属客户端处理。
+- 插话绑定原轮次。桌面端拒绝时保留草稿，可手动插队。请求停止和插队暂停 Goal 会发送队首请求，实际生效时间取决于桌面端。

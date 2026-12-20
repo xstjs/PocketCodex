@@ -373,3 +373,11 @@ nav a+a {margin-left:0}
 .load-older,.to-latest {margin:0 auto 14px;padding:0 16px;border-radius:18px;font-size:14px;color:#12654e;background:#e9f4ee;font-weight:600}
 .to-latest {flex:none;min-height:36px;margin:2px auto}
 .load-older:disabled {opacity:.75;background:none}
+
+#approval .questionCard {white-space:normal}
+.questionGroup {display:grid;gap:6px;margin-bottom:10px}
+#approval .questionCard button,.questionGroup input {display:block;text-align:left;font-size:16px;padding:10px 12px;border:1px solid #a4b8b2;border-radius:12px;min-height:44px;background:white;color:#16372e;width:100%;margin:0;white-space:normal}
+#approval .questionCard button[aria-pressed=true],#approval .questionCard .replyChoice {background:#08664f;color:white}
+#approval .questionCard .replyChoice {text-align:center}
+.questionGroup small {display:block;font-weight:400;opacity:.87}
+.answerStatus {color:#783700}

@@ -21,6 +21,7 @@ if(!pocketLinks.windows){ui.winDevice.hidden=true;sessionStorage.removeItem("dev
 const windowsMode = location.origin === pocketLinks.windows || sessionStorage.getItem("device") === "windows";
 const endpoint = windowsMode ? pocketLinks.windows : "";
 const nativeWindows = location.origin === pocketLinks.windows;
+if(nativeWindows && !macOrigin)ui.macDevice.hidden=true;
 let canStream = !windowsMode || nativeWindows;
 const prefix = windowsMode ? "windows:" : "";
 const device = windowsMode ? "Windows" : "Mac";
@@ -160,12 +161,20 @@ async function uploadFiles() {
 const controls = el("div","","pocket-controls");
 const forever = el("button","∞ 持续");
 const goalButton = el("button","Goal");
+const stopRequest=el("button","请求停止");
+stopRequest.hidden=true;
+stopRequest.onclick=async()=>{
+  if(sending||saving||controlPending||!confirm("将停止请求放到桌面队首，当前轮可能继续运行。确认提交？"))return;
+  controlPending=true;
+  try{const r=await api("requestStop",{revision});if(r?.notice)alert(r.notice)}
+  finally{controlPending=false;read()}
+};
 const firstButton = el("button","插队");
 const goalState = {active:"进行中",paused:"已暂停",blocked:"受阻",complete:"已完成",usageLimited:"用量受限",budgetLimited:"预算受限"};
 let controlPending = false, goalView, previousEffort = "", inheritedEffort = "";
 controls.hidden = true;
 ui.effortBar.after(controls);
-for (const button of [forever,goalButton,firstButton]) {
+for (const button of [forever,goalButton,firstButton,stopRequest]) {
   button.type="button"; controls.append(button);
 }
 function drawControls(r) {
@@ -181,6 +190,9 @@ function drawControls(r) {
   firstButton.hidden = !r.controls || !r.busy || (!r.desktop && !r.canStop);
   firstButton.disabled = controlPending;
   ui.steer.textContent="插话";
+  stopRequest.hidden=!r.desktopRunning;
+  stopRequest.disabled=!!r.stopRequested;
+  stopRequest.textContent=r.stopRequested?"已请求停止":"请求停止";
   ui.stop.title="中断当前轮，保留待发消息";
 }
 forever.onclick = async () => {
@@ -204,6 +216,18 @@ goalButton.onclick = async () => {
   dialog.append(heading);
   const field=el("textarea","");
   if (g) {
+    for(const line of g.digest||[])dialog.append(el("p",line.label+" · "+line.text));
+    if(g.status==="active" && g.position!=null){
+      const pause=el("button",g.position?"暂停请求已排队":"插队请求暂停");
+      pause.disabled=!!g.position;
+      pause.onclick=async()=>{
+        if(id!==key || sending || saving || controlPending)return;
+        pause.disabled=true;
+        const r=await api("pauseFirst",{token:g.key});
+        if(r){alert(r.result);dialog.close();read()}else{pause.disabled=false;error.textContent=ui.error.textContent}
+      };
+      dialog.append(pause);
+    }
     dialog.append(el("p",g.objective),el("small","已用 "+g.tokensUsed+" tokens"+(g.tokenBudget==null?"":" / "+g.tokenBudget)));
   } else {
     field.placeholder="输入目标和完成标准"; field.rows=5; field.maxLength=4000;
@@ -246,7 +270,8 @@ goalButton.onclick = async () => {
 function showQueue(r) {
   drawControls(r);
   targetTurn = r.targetTurn;
-  ui.steer.hidden = !r.canStop;
+  ui.steer.hidden = !(r.canSteer ?? r.canStop);
+  ui.steer.title = r.desktop ? "尝试插入桌面当前轮。失败时保留草稿" : "补充到当前回复";
   ui.send.hidden = false;
   if (ui.send.dataset.busy !== String(r.busy)) {
     ui.send.dataset.busy = String(r.busy);
@@ -396,7 +421,7 @@ async function api(action, data = {}) {
     if (!r.ok) throw Error("连接失败，HTTP "+r.status);
     if (probe) { reached=true; windowsUnavailable=false; windowsNote(); }
     const result = await r.json();
-    if (result.error) throw Error(result.error);
+    if (result.error && action!=="receipt" && action!=="send") throw Error(result.error);
     if (windowsMode && !canStream && result.viewStream === true) {
       canStream = true;
       watchScreen();
@@ -445,7 +470,7 @@ function render() {
       el("b", t.title),
       el(
         "small",
-        t.project + (t.goalStatus==="active"?" · Goal 进行中":t.goalStatus==="paused"?" · Goal 已暂停":"") + (t.waiting ? " · 等待审批" : t.busy ? " · 运行中" : ""),
+        t.project + (t.goalStatus==="active"?" · Goal 进行中":t.goalStatus==="paused"?" · Goal 已暂停":"") + (t.waiting ? " · 等待确认" : t.busy ? " · 运行中" : ""),
       ),
     );
     row.append(
@@ -485,6 +510,7 @@ function openChat(next, title) {
   ui.logo.hidden = ui.home.hidden = id !== null;
   ui.back.hidden = ui.chat.hidden = ui.foot.hidden = id === null;
   resetTimeline();
+  ui.approval._stamp=null;
   ui.approval.replaceChildren();
   ui.progress.textContent = id ? "加载中…" : "新会话 · " + device;
   ui.send.disabled = !!id;
@@ -644,6 +670,7 @@ function paintTimeline(view,nodes) {
 function messageNode(m) {
     const article=el("article",m.text,m.user?"user":"assistant");
     for(const f of m.files || []) {
+      if(f.unavailable){article.append(el("small",f.name+" · 原链接不可用，文件可能已移动或不在可下载范围","delivery"));continue}
       if(!/^[a-f0-9-]{36}$/.test(f.ticket)) continue;
       const link=el("a","","delivery");
       link.href=endpoint+"/download/"+f.ticket;
@@ -687,8 +714,73 @@ function paintView(r) {
         ),
       ].join("\n")
     : "";
+  renderRequests(r);
+  if (follow) box.scrollTop = box.scrollHeight;
+}
+function renderRequests(r) {
+  const list = [...(r.requests||[]),...(r.questions||[])];
+  const stamp=JSON.stringify([id,list,r.revision]);
+  if(ui.approval._stamp===stamp)return;
+  ui.approval._stamp=stamp;
   ui.approval.replaceChildren();
-  for (const a of r.requests) {
+  for (const a of list) {
+    if(a.questions?.length){
+      const panel=el("div","","questionCard");
+      const getters=a.questions.map((q,i)=>{
+        const group=el("div","","questionGroup");
+        group.append(el("strong",q.title||q.question));
+        const buttons=[];
+        let selected=null;
+        function select(button){
+          selected=button;
+          for(const b of buttons)b.setAttribute("aria-pressed",String(b===button));
+        }
+        const field=el("input","");
+        field.type=q.isSecret?"password":"text";
+        field.maxLength=4000;
+        field.autocomplete="off";
+        field.placeholder=q.options?.length?"或填写其他回答":"输入回答";
+        field.oninput=()=>select(null);
+        for(const opt of q.options||[]){
+          const label=typeof opt==="string"?opt:opt.label;
+          const b=el("button",label);
+          b.type="button"; b.value=label;
+          b.setAttribute("aria-pressed","false");
+          if(opt.description)b.append(el("small",opt.description));
+          b.onclick=()=>{field.value="";select(b)};
+          buttons.push(b);group.append(b);
+        }
+        if(!buttons.length || q.isOther || !a.token)group.append(field);
+        panel.append(group);
+        return ()=>selected?.value || field.value.trim();
+      });
+      const send=el("button",a.token?"提交回答":"发送回答","replyChoice");
+      const hint=el("div","","answerStatus");
+      send.type="button";
+      const key=id;
+      send.onclick=async()=>{
+        if(key!==id || sending || saving || controlPending || !panel.isConnected)return;
+        const answers=getters.map(get=>get());
+        if(answers.some(v=>!v)){hint.textContent="请回答全部问题";return}
+        send.disabled=true;
+        try {
+          if(a.token){
+            const ok=await api("answer",{token:a.token,answers});
+            if(ok?.answered)panel.remove();
+            else hint.textContent=ui.error.textContent||"提交未确认，请刷新核对";
+            if(key===id)read();
+          } else {
+            if(ui.input.value.trim() || selectedFiles().length){
+              hint.textContent="请先处理输入框里的草稿或附件，再提交回答";return;
+            }
+            ui.input.value=a.questions.map((q,i)=>q.title+" — "+answers[i]).join("\n");
+            if(ui.input.value.length>12000){hint.textContent="回答过长，请在输入框编辑后发送";return}
+            await submitMessage(!ui.steer.hidden?"steer":busy?"front":"send");
+          }
+        } finally {send.disabled=false}
+      };
+      panel.append(send,hint);ui.approval.append(panel);continue;
+    }
     const d = el("div", a.detail);
     for (const decision of ["decline", "accept"]) {
       const b = el("button", decision === "accept" ? "允许一次" : "拒绝");
@@ -699,7 +791,6 @@ function paintView(r) {
     }
     ui.approval.append(d);
   }
-  if (follow) box.scrollTop = box.scrollHeight;
 }
 document.querySelector("form").onsubmit = (e) => {
   e.preventDefault();
@@ -770,10 +861,12 @@ async function checkReceipt(ticket, r, message) {
   if (!r || r.pending || !r.id || (id && r.id !== id)) {
     if (!r?.pending) sessionStorage.removeItem(prefix+"pending");
     ui.send.disabled = !!id && revision === undefined;
-    ui.progress.textContent = "发送未确认，请先核对对话记录";
+    ui.progress.textContent = r?.error || "发送未确认，请先核对对话记录";
+    if(r?.error) {ui.queueNotice.hidden=false;ui.queueNotice.textContent=r.error;alert(r.error)}
+    if(id)read();
     return;
   }
-  ui.send.disabled = true;
+  ui.send.disabled = !r.steered && !r.queued;
   const display =
     message ||
     selectedFiles()
@@ -839,7 +932,9 @@ function watchScreen() {
       if (stream === events && !lastPush && !sending && !saving) read();
     }, 2200);
     stream.addEventListener("view", (e) => {
-      if (stream !== events || id !== key || sending || saving || reading || document.hidden) return;
+      if(stream!==events || id!==key || document.hidden)return;
+      if(reading){dirty=true;return}
+      if(sending||saving)return;
       const view = JSON.parse(e.data);
       if (!view.messages) return;
       clearTimeout(fallbackTimer);

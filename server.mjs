@@ -4,12 +4,12 @@ import * as paths from "node:path";
 import { realpath, stat, open } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
 import { homedir } from "node:os";
-const projects = new Map(), tickets = new Map();
+const projects = new Map(), tickets = new Map(), ticketIndex=new Map();
 async function inspectOutput(root, path) {
   const rel = paths.relative(root,path);
   if (!rel || paths.isAbsolute(rel) || rel.split(paths.sep).some(x=>x.startsWith(".") || /[:\x00-\x1f]|^(credentials?|secrets?|id_rsa|id_ed25519|auth)(\.|$)/i.test(x))) return;
-  if (!/\.(pdf|docx?|xlsx?|pptx?|csv|tsv|md|txt|tex|rtf|html?|png|jpe?g|svg|webp|gif|heic|mp[34]|mov|wav|m4a|zip|gz|7z|tar|py|js|mjs|tsx?|jsx|css|ipynb|json|cpp|c|java|rs|go|sh|sql|xml|yaml|yml|bib|eps|tiff?)$/i.test(path)) return;
-  if (await realpath(path) !== path) return;
+  if (!/\.(rpk|abp|shortcut|ux|apk|aab|ipa|wasm|7z|rar|epub|psd|stl|step|dxf|webm|mkv|flac|aac|ods|odt|odp|pages|numbers|keynote|pdf|docx?|xlsx?|pptx?|csv|tsv|md|txt|tex|rtf|html?|png|jpe?g|svg|webp|gif|heic|mp[34]|mov|wav|m4a|zip|gz|7z|tar|py|js|mjs|tsx?|jsx|css|ipynb|json|cpp|c|java|rs|go|sh|sql|xml|yaml|yml|bib|eps|tiff?)$/i.test(path)) return;
+  if (paths.relative(await realpath(path),path)!=="") return;
   const s = await stat(path);
   if (s.isFile() && s.nlink === 1) return s;
 }
@@ -18,24 +18,41 @@ async function outputs(id, turn, text) {
   if (!cwd || !paths.isAbsolute(cwd)) return [];
   const root=await realpath(cwd).catch(()=>null);
   if (!root || root===paths.parse(root).root || root===homedir()) return [];
-  const candidates=new Set();
+  const candidates=new Set(), linked=new Set();
   for (const item of turn.items)
     if (item.type==="fileChange" && item.status==="completed")
       for (const change of item.changes || [])
         if (change.kind?.type!=="delete" && change.path) candidates.add(change.movePath || change.kind?.movePath || change.path);
   for (const m of text.matchAll(/\]\(\s*(?:<([^>\n]+)>|([^)\n]+))\s*\)|`([^`\n]+)`/g)) {
     const raw=(m[1]||m[2]||m[3]).trim().replace(/^sandbox:/,"").replace(/#L\d+.*$/,"");
-    try { candidates.add(decodeURIComponent(raw)); } catch { candidates.add(raw); }
+    let decoded=raw;
+    try { decoded=decodeURIComponent(raw) } catch {}
+    candidates.add(decoded);
+    if(m[1]||m[2]) linked.add(decoded);
   }
   const files=[];
-  for (const raw of [...candidates].slice(0,100)) {
+  for (const raw of [...new Set([...linked,...candidates])].slice(0,100)) {
     if (/^(?:[a-z]+:\/\/|[\\/]{2})/i.test(raw)) continue;
-    const path=paths.resolve(root,raw);
+    const path=paths.resolve(root,process.platform==="win32" ? raw.replace(/^\/(?=[a-z]:[\\/])/i,"") : raw);
     const s=await inspectOutput(root,path).catch(()=>null);
-    if (!s || files.some(f=>f.relative===paths.relative(root,path))) continue;
-    const ticket=randomUUID();
-    tickets.set(ticket,{root,path,dev:s.dev,ino:s.ino,time:s.mtimeMs,size:s.size,expires:Date.now()+86400000});
-    if(tickets.size>10000) tickets.delete(tickets.keys().next().value);
+    if(!s){
+      if(linked.has(raw) && /\.(rpk|abp|shortcut|zip|pdf|docx?|xlsx?|pptx?|md)$/i.test(raw))
+        files.push({unavailable:true,name:paths.basename(path)});
+      continue;
+    }
+    if(files.some(f=>f.relative===paths.relative(root,path)))continue;
+    const fingerprint=JSON.stringify([root,path,s.dev,s.ino,s.mtimeMs,s.size]);
+    let ticket=ticketIndex.get(fingerprint);
+    if(!(tickets.get(ticket)?.expires>Date.now()+60000)){
+      if(ticket)tickets.delete(ticket);
+      ticket=randomUUID();
+      ticketIndex.set(fingerprint,ticket);
+      tickets.set(ticket,{fingerprint,root,path,dev:s.dev,ino:s.ino,time:s.mtimeMs,size:s.size,expires:Date.now()+86400000});
+      if(tickets.size>10000){
+        const first=tickets.keys().next().value;
+        ticketIndex.delete(tickets.get(first).fingerprint);tickets.delete(first);
+      }
+    }
     files.push({ticket,name:paths.basename(path),relative:paths.relative(root,path),size:s.size});
   }
   return files;
@@ -67,12 +84,18 @@ import {
   writeFileSync,
   renameSync,
 } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { basename } from "node:path";
 process.chdir(import.meta.dirname);
 import { readConfig } from "./config.mjs";
 const {address,phone,port,cwd,cli:executable,links}=readConfig();
 const host = address + ":" + port;
+import {peerGate} from "./peer.mjs";
+const secondaryUI=peerGate(process.env.POCKET_UI_ORIGIN,{address,phone,port});
+if(process.platform==="win32"){
+  links.windows="http://"+host;
+  links.mac=process.env.POCKET_UI_ORIGIN || "";
+}
 const approvals = new Map(),
   active = new Map(),
   known = new Map();
@@ -96,7 +119,7 @@ async function connect(reader = false) {
   const cli = spawn(
     executable,
     ["app-server"],
-    { stdio: ["pipe", "pipe", "ignore"], cwd: process.env.HOME },
+    { stdio: ["pipe", "pipe", "ignore"], windowsHide:true, cwd: process.env.USERPROFILE || process.env.HOME },
   );
   const pending = new Map();
   let seq = 0;
@@ -142,7 +165,7 @@ async function connect(reader = false) {
   try {
     await client.rpc("initialize", {
       clientInfo: { name: "pocket", version: "1.1" },
-      capabilities: { experimentalApi: reader },
+      capabilities: { experimentalApi: true },
     });
     client.write({ method: "initialized" });
     return client;
@@ -172,6 +195,14 @@ const operations = {
 // In particular, never forward the underlying item or tool arguments.
 function record(feed, item, done) {
   let entry;
+  if(item.type==="agentMessage" && item.questions?.length) {
+    feed.set(item.id,{kind:"question",key:item.id,questions:item.questions});
+    return;
+  }
+  if(item.type==="userMessage") {
+    const answer=displayInput(item.content);
+    for(const [k,q] of feed) if(q.kind==="question" && (answer.includes(q.key)||q.questions.every(v=>answer.includes(v.title)))) feed.delete(k);
+  }
   if (item.type === "reasoning") {
     const parts = (item.summary || []).filter((s) => typeof s === "string");
     if (!parts.some(Boolean)) return;
@@ -214,6 +245,7 @@ async function savedFeed(id, turn) {
       limit: 48,
       sortDirection: "desc",
     });
+    for(const item of turn.items) if(item.questions?.length) record(feed,item,true);
     for (const { item } of data.reverse())
       record(feed, item, item.status !== "inProgress");
   } catch {
@@ -226,7 +258,16 @@ function onEvent(client, msg) {
   const { method, id, params: p } = msg;
   const key = p?.threadId,
     job = active.get(key);
+  if(method==="serverRequest/resolved" && job?.client===client){
+    for(const [k,a] of approvals) if(a.key===key && a.id===p.requestId) approvals.delete(k);
+    return notify(key);
+  }
   if (id != null) {
+    if(job?.client===client && method==="item/tool/requestUserInput" && p.questions?.length) {
+      const token=randomUUID();
+      approvals.set(token,{token,id,key,questions:p.questions,turn:p.turnId});
+      return notify(key);
+    }
     if (
       job?.client === client &&
       [
@@ -256,6 +297,10 @@ function onEvent(client, msg) {
     return;
   }
   if (job?.client !== client) return;
+  if(method==="turn/started" && p.turn?.id && !job.advancing){
+    job.turn=p.turn.id;
+    return notify(key);
+  }
   if (method === "item/reasoning/summaryTextDelta") {
     if (
       !Number.isInteger(p.summaryIndex) ||
@@ -494,7 +539,7 @@ async function mobileTurns(id, turns) {
     }
     if (!unfinished(turn)) {
       const reply=messages.slice(startIndex).findLast(m=>!m.user);
-      const files=await outputs(id,turn,reply?.text||"").catch(()=>[]);
+      const files=await outputs(id,turn,messages.slice(startIndex).filter(m=>!m.user).map(m=>m.text).join("\n")).catch(()=>[]);
       if(files.length) {
         if(reply) reply.files=files;
         else messages.push({text:"已修改文件",files});
@@ -508,12 +553,109 @@ async function mobileTurns(id, turns) {
       m.text = m.text.split(separator).at(-1);
   return {messages, insertAt, turnIds:turns.map(t => t.id), historyCursor:turns.historyCursor || null};
 }
+function goalDigest(turns,activity,partial){
+  const user=[], replies=[], notes=[];
+  function clean(s){
+    return (s||"").split(separator).at(-1).replace(/\x60\x60\x60[\s\S]*?(?:\x60\x60\x60|$)/g," ").replace(/\[([^\]]+)\]\([^)]+\)/g,"$1").replace(/\[Pocket 附件\].*/g,"").replace(/[*#`]+/g,"").replace(/\s+/g," ").trim();
+  }
+  function clip(s,n){return s.length>n?s.slice(0,n)+"…":s}
+  for(const t of turns)for(const x of t.items||[]){
+    if(x.type==="userMessage"){
+      const s=clean(displayInput(x.content));
+      if(s&&!s.startsWith("【Pocket 暂停 Goal")&&!s.startsWith("<"))user.push(s);
+    }
+    if(x.type==="agentMessage"&&x.text)(x.phase==="commentary"?notes:replies).push(clean(x.text));
+  }
+  if(partial)notes.push(clean(partial));
+  else if(activity.some(x=>x.kind==="note")) notes.push(clean(activity.filter(x=>x.kind==="note").at(-1).text));
+  const result=[],seen=new Set();
+  function add(label,s,n=145){
+    if(!s||seen.has(s))return;
+    seen.add(s);result.push({label,text:clip(s,n)});
+  }
+  add("最近要求",user.at(-1),95);
+  const last=replies.filter(Boolean).at(-1);
+  const sentences=(last||"").split(/(?<=[。！？])\s*/);
+  const important=sentences.find(s=>/完成|结果|验证|发现|确认|已将|修复|测试|结论|通过/.test(s));
+  add("最近回复",important||last);
+  const progress=notes.filter(Boolean).at(-1);
+  if(unfinished(turns.at(-1))||!last)add("最新进展",progress);
+  const todo=sentences.findLast(s=>/尚未|还需|仍需|未解决|下一步|接下来|仍然|阻塞|还差|等待|待验证/.test(s));
+  if(todo!==important)add("回复中提到的待办",todo);
+  if(!last&&!progress)add("最近操作",activity.filter(x=>x.kind==="operation").at(-1)?.text);
+  return result;
+}
+
+const pauseLocks = new Set();
+const goalKey = g => g && createHash("sha256").update(JSON.stringify([g.createdAt,g.objective])).digest("hex");
+const pauseText = g => "【Pocket 暂停 Goal · "+goalKey(g).slice(0,12)+"】用户请求暂停本会话当前 Goal（创建时间 "+g.createdAt+"，目标开头："+JSON.stringify(g.objective.slice(0,80))+"）。如果目标已更换或不再活跃，不作修改。请立即用可用的 Goal 管理功能将其设为 paused，保留目标和进度，停止继续执行该计划。不要标记完成、删除目标或终止其他任务。核实状态后简短回复；若无法暂停，请明确说明。";
+async function queuedGoal(id) {return getGoal(rpc,id)}
+async function pauseFirst(id,key) {
+  if(pauseLocks.has(id)) throw Error("正在提交，请稍后刷新");
+  pauseLocks.add(id);
+  try {
+    const goal=await queuedGoal(id);
+    if(!goal || goal.status!=="active" || goal.key!==key) throw Error("Goal 已变化，请刷新后确认");
+    if(active.has(id)) throw Error("本轮由 Pocket 执行，请先停止本轮再操作");
+    const text=pauseText(goal);
+    const list=async()=>rpc("thread/queue/list",{threadId:id,limit:50});
+    let page=await list();
+    if(page.nextCursor || page.data.length>=50) throw Error("队列过长，请先整理待发消息");
+    let q=page.data.find(x=>displayInput(x.input)===text);
+    if(!q){
+      const fresh=await queuedGoal(id);
+      if(fresh?.status!=="active" || fresh.key!==key)throw Error("Goal 已变化，请刷新");
+      q=(await rpc("thread/queue/add",{threadId:id,clientUserMessageId:randomUUID(),input:[{type:"text",text}]})).queuedSubmission;
+      sentToDesktop.add(q.id);
+    }
+    for(let i=0;i<3;i++){
+      page=await list();
+      if(!page.data.some(x=>x.id===q.id))return {result:"已离开队列，等待确认 Goal 状态"};
+      queued.add(id);
+      if(page.data[0].id===q.id)return {result:"已置顶，等待桌面端处理"};
+      if(page.nextCursor)break;
+      try{await rpc("thread/queue/reorder",{threadId:id,queuedSubmissionIds:[q.id,...page.data.filter(x=>x.id!==q.id).map(x=>x.id)]})}catch{continue}
+    }
+    return {result:(await list()).data[0]?.id===q.id?"已置顶，等待桌面端处理":"暂未确认置顶，请刷新查看队列"};
+  } finally {pauseLocks.delete(id);notify(id)}
+}
+
+const stopNote = turn => "【Pocket 请求停止 · "+turn+"】请停止继续执行上一轮任务，简短回报进度并等待用户下一条指令。保留代码、数据、Goal 和其他任务，不要终止独立的后台进程。";
+async function priority(id,revision,input,stop=false){
+  if(pauseLocks.has(id))throw Error("正在调整队列，请稍后再试");
+  pauseLocks.add(id);
+  try{
+    const list=()=>rpc("thread/queue/list",{threadId:id,limit:50});
+    const before=await list();
+    const latest=(await rpc("thread/turns/list",{threadId:id,limit:1,sortDirection:"desc",itemsView:"notLoaded"})).data[0];
+    if(active.has(id)||!latest||latest.id!==revision||!(unfinished(latest)||(!stop&&before.data.length)))throw Error("原轮次已变化，请刷新后确认");
+    const text=stopNote(revision);
+    if(stop) input=[{type:"text",text}];
+    let q=stop&&before.data.find(x=>displayInput(x.input)===text);
+    if(!q){
+      if(before.nextCursor||before.data.length>=50)throw Error("队列过长，请先整理待发消息");
+      q=(await rpc("thread/queue/add",{threadId:id,clientUserMessageId:randomUUID(),input})).queuedSubmission;
+      sentToDesktop.add(q.id);
+    }
+    queued.add(id);
+    const result=notice=>({id,queued:true,desktop:true,notice});
+    for(let i=0;i<3;i++){
+      const page=await list().catch(()=>null);
+      if(!page||page.nextCursor)break;
+      if(!page.data.some(x=>x.id===q.id))return result("消息已离开队列，请核对桌面回复");
+      if(page.data[0].id===q.id)return result(stop?"停止请求已置顶，等待桌面处理":"已插到队首，等待桌面处理");
+      if(i<2)await rpc("thread/queue/reorder",{threadId:id,queuedSubmissionIds:[q.id,...page.data.filter(x=>x.id!==q.id).map(x=>x.id)]}).catch(()=>{});
+    }
+    return result("已提交，未确认置顶，请核对队列");
+  }finally{pauseLocks.delete(id);notify(id)}
+}
+
 async function handle({
   action,
   id,
   cursor,
   token,
-  decision,
+  decision, answers,
   message,
   revision,
   create,
@@ -533,18 +675,19 @@ async function handle({
       sortKey: "updated_at",
     });
     return {
-      cursor: r.nextCursor,
-      rows: [...new Map(r.data.map((t) => [t.id, t])).values()].map((t) => {
+      viewStream:true, cursor: r.nextCursor,
+      rows: await Promise.all([...new Map(r.data.map((t) => [t.id, t])).values()].map(async (t) => {
+        const goalStatus=(await getGoal(rpc,t.id).catch(()=>null))?.status;
         return {
           id: t.id,
           title: remember(t),
           project: basename(t.cwd),
           time: t.updatedAt,
           mobile: owned.has(t.id),
-          busy: active.has(t.id) || queued.has(t.id),
+          goalStatus, busy: goalStatus==="active" || active.has(t.id) || queued.has(t.id),
           waiting: [...approvals.values()].some((a) => a.key === t.id),
         };
-      }),
+      })),
       model: config.model,
       fast: true,
     };
@@ -557,6 +700,8 @@ async function handle({
   const creating = action === "send" && id === "" && create === true;
   if (!creating && (!id || (!known.has(id) && !owned.has(id))))
     throw Error("请从列表打开原对话，或点击新建对话");
+  if(action==="pauseFirst")return pauseFirst(id,token);
+  if(action==="requestStop")return priority(id,revision,null,true);
   if (action === "history") {
     if (typeof cursor !== "string" || !cursor || cursor.length > 4096)
       throw Error("缺少有效的历史记录位置，请重新打开会话");
@@ -628,7 +773,7 @@ async function handle({
       else messages.push({ text: job.partial });
     }
     return {
-      messages, turnIds, historyCursor,
+      viewStream:true, messages, turnIds, historyCursor,
       activity:
         waiting && !job && !external ? [] : displayFeed(job?.feed || feed),
       insertAt,
@@ -640,7 +785,10 @@ async function handle({
       defaultEffort,
       choice: preferences.get(id) || "",
       currentEffort: job?.effort || effort || null,
-      goal: await goalRead,
+      goal: await goalRead.then(g=>g && ({...g,summary:g.objective.slice(0,100),digest:goalDigest(t.turns,displayFeed(job?.feed||feed),job?.partial),position:desktopPending.findIndex(x=>x.text===pauseText(g))+1})),
+      desktopControl: !job && (external||waiting),
+      desktopRunning: external,
+      stopRequested: external && desktopPending.some(x=>x.text===stopNote(latest.id)),
       controls: true,
       model: config.model,
       fast: !external && !waiting,
@@ -649,7 +797,9 @@ async function handle({
       mobile: owned.has(id),
       busy: !!job || !!waiting || external,
       canStop: !!job?.turn,
-      targetTurn: job?.turn || null,
+      canSteer: !!job?.turn || external,
+      targetTurn: job?.turn || (external ? latest.id : null),
+      questions:[...(job?.feed || feed).values()].filter(q=>q.kind==="question" && !pending.some(v=>q.questions.every(x=>v.text.includes(x.title)))) ,
       pending,
       queueError: queueErrors.get(id),
       progress: external
@@ -660,12 +810,27 @@ async function handle({
       plan: job?.plan,
       requests: [...approvals.values()]
         .filter((a) => a.key === id)
-        .map(({ token, detail }) => ({ token, detail })),
+        .map(({ token, detail, questions }) => ({ token, detail, questions })),
     };
+  }
+  if(action==="answer"){
+    const a=approvals.get(token),job=active.get(id);
+    if(!a?.questions || a.key!==id || !job || a.turn!==job.turn) throw Error("问题已失效，请刷新");
+    if(!Array.isArray(answers)||answers.length!==a.questions.length) throw Error("请回答全部问题");
+    const entries=a.questions.map((q,i)=>{
+      const v=answers[i];
+      if(typeof v!=="string" || !v.trim() || v.length>4000 ||
+        (q.options?.length && !q.isOther && !q.options.some(o=>o.label===v))) throw Error("请检查第 "+(i+1)+" 个回答");
+      return [q.id,{answers:[v]}];
+    });
+    job.client.write({id:a.id,result:{answers:Object.fromEntries(entries)}});
+    approvals.delete(token);
+    notify(id);
+    return {answered:true};
   }
   if (action === "approve") {
     const a = approvals.get(token);
-    if (a?.key !== id || !["accept", "decline"].includes(decision))
+    if (a?.questions || a?.key !== id || !["accept", "decline"].includes(decision))
       throw Error("审批已失效");
     approvals.delete(token);
     active.get(id).client.write({ id: a.id, result: { decision } });
@@ -715,6 +880,19 @@ async function handle({
     const running = active.get(id);
     queueErrors.delete(id);
     if (mode === "steer") {
+      if (!running && !creating && targetTurn && revision===targetTurn) {
+        const latest=(await recent(id)).at(-1);
+        if(latest?.id!==targetTurn || !unfinished(latest)) throw Error("当前轮已变化，草稿已保留");
+        try {
+          await rpc("turn/steer",{threadId:id,expectedTurnId:targetTurn,input,clientUserMessageId:randomUUID()});
+        } catch(e) {
+          if(/not found|not loaded|active writer|no active turn|not initialized|not running|no rollout|not steerable/i.test(e.message))
+            throw Error("桌面端无法接收本轮插话，草稿已保留。可点「插队」优先下一轮。");
+          throw e;
+        }
+        notify(id);
+        return {id,steered:true};
+      }
       if (!running?.turn || targetTurn !== running.turn)
         throw Error("原回复已结束，草稿已保留");
       await running.client.rpc("turn/steer", {
@@ -723,7 +901,10 @@ async function handle({
         input,
         clientUserMessageId: randomUUID(),
       });
-      running.followups.push(text);
+      if(running.turn===targetTurn) {
+        running.followups.push(text);
+        for(const [k,q] of running.feed) if(q.kind==="question" && q.questions.every(v=>text.includes(v.title))) running.feed.delete(k);
+      }
       notify(id);
       return { id, steered: true };
     }
@@ -822,12 +1003,14 @@ http
       "default-src 'self'; connect-src 'self' " + links.windows + "; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
     );
     res.setHeader("X-Content-Type-Options", "nosniff");
-    if (
+    const fromUI=secondaryUI(req,res);
+    if(fromUI && req.method==="OPTIONS")return res.writeHead(204).end();
+    if (!fromUI && (
       ![phone, address].includes(peer) ||
       req.headers.host !== host ||
       (req.headers.origin && req.headers.origin !== "http://" + host) ||
       (req.headers["sec-fetch-site"] === "cross-site" && !shellNavigation(req))
-    )
+    ))
       return res.writeHead(403).end();
     if (req.method === "GET" && routes.has(req.url))
       return routes.get(req.url)(req, res);
@@ -851,7 +1034,7 @@ http
       req.method !== "POST" ||
       !["/api", "/upload"].includes(req.url) ||
       req.headers["x-pocket"] !== "1" ||
-      req.headers.origin !== "http://" + host
+      (!fromUI && req.headers.origin !== "http://" + host)
     )
       return res.writeHead(403).end();
     res.setHeader("Content-Type", "application/json");
