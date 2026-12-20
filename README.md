@@ -46,3 +46,9 @@ npm start
 `.env`、`uploads/`、`mobile.ids` 和 `efforts.json` 仅留在本机。附件会保存在磁盘上，清理前请确认任务已结束。发送给模型的内容受本机 Codex 的供应商配置影响。
 
 图标脚本使用 Lucide，许可见 [LICENSE-LUCIDE](LICENSE-LUCIDE)。
+
+## 手机端扩展
+
+会话页支持实时更新、队列提到首位、Goal 管理和项目输出文件下载。Goal 操作依赖 CLI 版本。下载仅适用于可识别的项目文件，链接会过期。只允许受信任的设备接入，避免在项目目录放置私密文件。
+
+可在本地 .env 中设置 POCKET_TRAINING_URL 和 POCKET_USAGE_URL。POCKET_WINDOWS_ORIGIN 指向独立部署且允许此来源的兼容 Windows 后端，POCKET_RELAY_ORIGIN 用于可选中继。两个来源只填写协议、主机及端口。所有链接会发给浏览器，不要包含凭据。更改后重启服务。

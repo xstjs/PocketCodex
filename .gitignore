@@ -16,3 +16,4 @@ efforts.json
 .codex/
 .DS_Store
 node_modules/
+private/

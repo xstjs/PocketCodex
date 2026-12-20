@@ -21,3 +21,9 @@ test("reject invalid ports and usage links", () => {
   for (const url of ["file:///tmp", "https://name@example.org"])
     assert.throws(() => readConfig({ POCKET_USAGE_URL: url }));
 });
+test("optional device links use explicit origins",()=>{
+  assert.equal(readConfig({}).links.windows,"");
+  assert.equal(readConfig({POCKET_WINDOWS_ORIGIN:"http://example.org:8877/"}).links.windows,"http://example.org:8877");
+  for(const v of ["javascript:x","https://u@example.org","https://example.org/path"])
+    assert.throws(()=>readConfig({POCKET_WINDOWS_ORIGIN:v}));
+});

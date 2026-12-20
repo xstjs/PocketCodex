@@ -1,3 +1,61 @@
+import { shellNavigation } from "./navigation.mjs";
+import { getGoal, changeGoal, moveFirst } from "./controls.mjs";
+import * as paths from "node:path";
+import { realpath, stat, open } from "node:fs/promises";
+import { pipeline } from "node:stream/promises";
+import { homedir } from "node:os";
+const projects = new Map(), tickets = new Map();
+async function inspectOutput(root, path) {
+  const rel = paths.relative(root,path);
+  if (!rel || paths.isAbsolute(rel) || rel.split(paths.sep).some(x=>x.startsWith(".") || /[:\x00-\x1f]|^(credentials?|secrets?|id_rsa|id_ed25519|auth)(\.|$)/i.test(x))) return;
+  if (!/\.(pdf|docx?|xlsx?|pptx?|csv|tsv|md|txt|tex|rtf|html?|png|jpe?g|svg|webp|gif|heic|mp[34]|mov|wav|m4a|zip|gz|7z|tar|py|js|mjs|tsx?|jsx|css|ipynb|json|cpp|c|java|rs|go|sh|sql|xml|yaml|yml|bib|eps|tiff?)$/i.test(path)) return;
+  if (await realpath(path) !== path) return;
+  const s = await stat(path);
+  if (s.isFile() && s.nlink === 1) return s;
+}
+async function outputs(id, turn, text) {
+  const cwd=projects.get(id);
+  if (!cwd || !paths.isAbsolute(cwd)) return [];
+  const root=await realpath(cwd).catch(()=>null);
+  if (!root || root===paths.parse(root).root || root===homedir()) return [];
+  const candidates=new Set();
+  for (const item of turn.items)
+    if (item.type==="fileChange" && item.status==="completed")
+      for (const change of item.changes || [])
+        if (change.kind?.type!=="delete" && change.path) candidates.add(change.movePath || change.kind?.movePath || change.path);
+  for (const m of text.matchAll(/\]\(\s*(?:<([^>\n]+)>|([^)\n]+))\s*\)|`([^`\n]+)`/g)) {
+    const raw=(m[1]||m[2]||m[3]).trim().replace(/^sandbox:/,"").replace(/#L\d+.*$/,"");
+    try { candidates.add(decodeURIComponent(raw)); } catch { candidates.add(raw); }
+  }
+  const files=[];
+  for (const raw of [...candidates].slice(0,100)) {
+    if (/^(?:[a-z]+:\/\/|[\\/]{2})/i.test(raw)) continue;
+    const path=paths.resolve(root,raw);
+    const s=await inspectOutput(root,path).catch(()=>null);
+    if (!s || files.some(f=>f.relative===paths.relative(root,path))) continue;
+    const ticket=randomUUID();
+    tickets.set(ticket,{root,path,dev:s.dev,ino:s.ino,time:s.mtimeMs,size:s.size,expires:Date.now()+86400000});
+    if(tickets.size>10000) tickets.delete(tickets.keys().next().value);
+    files.push({ticket,name:paths.basename(path),relative:paths.relative(root,path),size:s.size});
+  }
+  return files;
+}
+async function downloadFile(req,res) {
+  const t=tickets.get(req.url.slice("/download/".length));
+  let handle;
+  try {
+    if(!t || Date.now()>t.expires || !(await inspectOutput(t.root,t.path))) throw Error();
+    handle=await open(t.path,"r");
+    const s=await handle.stat();
+    if(!s.isFile() || s.dev!==t.dev || s.ino!==t.ino || s.mtimeMs!==t.time || s.size!==t.size) throw Error();
+    res.writeHead(200,{"Content-Type":"application/octet-stream","Content-Length":s.size,
+      "Content-Disposition":"attachment; filename*=UTF-8''"+encodeURIComponent(paths.basename(t.path)).replace(/['()*]/g,c=>"%"+c.charCodeAt(0).toString(16))});
+    await pipeline(handle.createReadStream(),res);
+  } catch {
+    if(!res.headersSent) res.writeHead(404,{"Content-Type":"text/plain; charset=utf-8"}).end("文件已更新、移走或链接已过期，请返回会话刷新。");
+    else res.destroy();
+  } finally {await handle?.close().catch(()=>{});}
+}
 import { upload, makeInput, displayInput } from "./uploads.mjs";
 import http from "node:http";
 import { spawn } from "node:child_process";
@@ -13,7 +71,7 @@ import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 process.chdir(import.meta.dirname);
 import { readConfig } from "./config.mjs";
-const { address, phone, port, cwd, cli: executable, usage } = readConfig();
+const {address,phone,port,cwd,cli:executable,links}=readConfig();
 const host = address + ":" + port;
 const approvals = new Map(),
   active = new Map(),
@@ -23,9 +81,14 @@ const owned = new Set(
     ? readFileSync("mobile.ids", "utf8").trim().split("\n")
     : [],
 );
+import { subscribe } from "./push.mjs";
 const clients = new Set();
 function notify(id) {
-  for (const c of clients) c.write("data: " + id + "\n\n");
+  for (const c of clients) {
+    if (c.watch) {
+      if (c.watch === id) c.update();
+    } else if (!c.writableNeedDrain) c.write("data: " + id + "\n\n");
+  }
 }
 // Keep the history reader independent. A loaded thread in a long-lived writer
 // would miss turns appended by the desktop between two phone messages.
@@ -62,10 +125,7 @@ async function connect(reader = false) {
     },
   };
   cli.stdin.on("error", () => cli.kill());
-  cli.on("error", () => {
-    console.error("无法启动 Codex，请检查 POCKET_CODEX 和执行权限");
-    client.close();
-  });
+  cli.on("error", () => client.close());
   cli.on("close", () => {
     if (reader) process.exit(1);
     for (const done of pending.values())
@@ -247,7 +307,7 @@ function onEvent(client, msg) {
 const { rpc } = await connect(true);
 const config = (await rpc("config/read", {})).config;
 const models = (await rpc("model/list", {})).data;
-const model = models.find((m) => m.model === config.model) || models.find((m) => m.isDefault);
+const model = models.find((m) => m.model === config.model) || models.find(m=>m.isDefault);
 config.model ||= model?.model;
 const efforts = (model?.supportedReasoningEfforts || []).map(
   (x) => x.reasoningEffort,
@@ -284,6 +344,7 @@ const fastTier =
 const settings = {
   model: config.model,
   serviceTier: fastTier,
+
 };
 const locks = new Set();
 const receipts = new Map();
@@ -296,6 +357,7 @@ function remember(thread) {
     thread.name ||
     thread.preview.split(separator).at(-1).slice(0, 70) ||
     "新会话";
+  projects.set(thread.id,thread.cwd);
   known.set(thread.id, title);
   return title;
 }
@@ -332,7 +394,7 @@ async function desktopQueue(id) {
     removable: sentToDesktop.has(q.id),
   }));
 }
-async function enqueueDesktop(id, input) {
+async function enqueueDesktop(id, input, front = false) {
   const { queuedSubmission: q } = await rpc("thread/queue/add", {
     threadId: id,
     clientUserMessageId: randomUUID(),
@@ -340,6 +402,10 @@ async function enqueueDesktop(id, input) {
   });
   sentToDesktop.add(q.id);
   queued.add(id);
+  if (front) {
+    try { await moveFirst(rpc, id, q.id); }
+    catch { notify(id); return {id,queued:true,desktop:true,notice:"已提交，未确认置顶。请核对队列，勿重复发送。"}; }
+  }
   notify(id);
   return { id, queued: true, desktop: true };
 }
@@ -400,13 +466,47 @@ async function resume(client, id, revision, input) {
     return null;
   }
 }
-async function recent(id) {
+async function recent(id, cursor = null) {
   const page = await rpc("thread/turns/list", {
-    threadId: id,
-    limit: 5,
-    sortDirection: "desc",
+    threadId: id, cursor, limit: cursor ? 20 : 5, sortDirection: "desc",
+    itemsView: "summary",
   });
-  return page.data.reverse();
+  const turns = page.data.reverse();
+  Object.defineProperty(turns,"historyCursor",{value:page.nextCursor || null});
+  return turns;
+}
+async function mobileTurns(id, turns) {
+  const latest = turns.at(-1);
+  const messages = [];
+  let insertAt = 0;
+  for (const turn of turns) {
+    const startIndex = messages.length;
+    for (const item of turn.items) {
+      if (item.type === "userMessage")
+        messages.push({
+          user: true,
+          text: displayInput(item.content),
+        });
+      if (turn === latest && item.type === "userMessage")
+        insertAt = messages.length;
+      if (item.type === "agentMessage" && item.phase !== "commentary")
+        messages.push({ text: item.text, id: item.id });
+    }
+    if (!unfinished(turn)) {
+      const reply=messages.slice(startIndex).findLast(m=>!m.user);
+      const files=await outputs(id,turn,reply?.text||"").catch(()=>[]);
+      if(files.length) {
+        if(reply) reply.files=files;
+        else messages.push({text:"已修改文件",files});
+      }
+    }
+    if (turn.error) messages.push({ text: turn.error.message });
+    for (let i=startIndex; i<messages.length; i++) messages[i].turnId = turn.id;
+  }
+  for (const m of messages)
+    if (m.user && m.text.startsWith(prefix))
+      m.text = m.text.split(separator).at(-1);
+  return {messages, insertAt, turnIds:turns.map(t => t.id), historyCursor:turns.historyCursor || null};
 }
 async function handle({
   action,
@@ -421,7 +521,7 @@ async function handle({
   attachments,
   mode,
   targetTurn,
-  queueKey,
+  queueKey, operation, objective,
 }) {
   if (action === "options")
     return { efforts, defaultEffort, model: config.model, fast: true };
@@ -447,7 +547,6 @@ async function handle({
       }),
       model: config.model,
       fast: true,
-      usage,
     };
   }
   if (action === "read" && !known.has(id) && /^[a-f0-9-]{36}$/.test(id)) {
@@ -458,6 +557,30 @@ async function handle({
   const creating = action === "send" && id === "" && create === true;
   if (!creating && (!id || (!known.has(id) && !owned.has(id))))
     throw Error("请从列表打开原对话，或点击新建对话");
+  if (action === "history") {
+    if (typeof cursor !== "string" || !cursor || cursor.length > 4096)
+      throw Error("缺少有效的历史记录位置，请重新打开会话");
+    return mobileTurns(id, await recent(id,cursor));
+  }
+  if (action === "goal" || action === "promote") {
+    if (locks.has(id)) throw Error("会话正在更新，请稍后重试");
+    locks.add(id);
+    try {
+      const job = active.get(id);
+      if (action === "goal") {
+        const call = job ? job.client.rpc.bind(job.client) : rpc;
+        return await changeGoal(call, id, token, operation, objective);
+      }
+      if (!job) return await moveFirst(rpc, id, queueKey);
+      const i = job.next.findIndex(q => q.key === queueKey);
+      if (i < 0) throw Error("待发消息已变化，请刷新");
+      job.next.unshift(job.next.splice(i,1)[0]);
+      return {first:true};
+    } catch(e) {
+      if (e.message.includes("active writer")) throw Error("桌面端正独占此会话，请在桌面修改 Goal");
+      throw e;
+    } finally { locks.delete(id); notify(id); }
+  }
   if (action === "effort") {
     if (locks.has(id)) throw Error("消息正在发送，请稍后再试");
     saveEffort(id, choice);
@@ -478,30 +601,17 @@ async function handle({
   }
   if (action === "read") {
     const current = active.get(id);
-    const desktopPending = current ? [] : await desktopQueue(id);
+    const goalRead = getGoal(current ? current.client.rpc.bind(current.client) : rpc, id)
+      .catch(() => undefined);
+    const [desktopPending, turns, effort] = current
+      ? [[], current.snapshot, current.effort]
+      : await Promise.all([desktopQueue(id), recent(id), threadEffort(id)]);
     const waiting = desktopPending.length > 0;
-    const t = { turns: current?.snapshot || (await recent(id)) };
-    const latest = t.turns.at(-1);
+    const t = { turns };
+    const latest = turns.at(-1);
     const feed = current?.feed || (await savedFeed(id, latest));
-    const messages = [];
-    let insertAt = 0;
-    for (const turn of t.turns) {
-      for (const item of turn.items) {
-        if (item.type === "userMessage")
-          messages.push({
-            user: true,
-            text: displayInput(item.content),
-          });
-        if (turn === latest && item.type === "userMessage")
-          insertAt = messages.length;
-        if (item.type === "agentMessage" && item.phase !== "commentary")
-          messages.push({ text: item.text, id: item.id });
-      }
-      if (turn.error) messages.push({ text: turn.error.message });
-    }
-    for (const m of messages)
-      if (m.user && m.text.startsWith(prefix))
-        m.text = m.text.split(separator).at(-1);
+    const {messages, insertAt:position, turnIds, historyCursor} = await mobileTurns(id,turns);
+    let insertAt = position;
     const job = active.get(id);
     const external = !job && unfinished(t.turns.at(-1));
     const pending = job
@@ -518,7 +628,7 @@ async function handle({
       else messages.push({ text: job.partial });
     }
     return {
-      messages,
+      messages, turnIds, historyCursor,
       activity:
         waiting && !job && !external ? [] : displayFeed(job?.feed || feed),
       insertAt,
@@ -529,7 +639,9 @@ async function handle({
       efforts,
       defaultEffort,
       choice: preferences.get(id) || "",
-      currentEffort: job?.effort || (await threadEffort(id)),
+      currentEffort: job?.effort || effort || null,
+      goal: await goalRead,
+      controls: true,
       model: config.model,
       fast: !external && !waiting,
       desktop: !!(external || waiting),
@@ -616,8 +728,10 @@ async function handle({
       return { id, steered: true };
     }
     if (running) {
-      if (mode !== "queue") throw Error("会话已开始，请刷新后排队发送");
-      running.next.push({
+      if (mode === "front" && (!targetTurn || targetTurn !== running.turn))
+        throw Error("当前轮次已变化，草稿已保留");
+      if (mode !== "queue" && mode !== "front") throw Error("会话已开始，请刷新后排队发送");
+      running.next[mode === "front" ? "unshift" : "push"]({
         key: randomUUID(),
         input,
         text,
@@ -626,7 +740,14 @@ async function handle({
       notify(id);
       return { id, queued: true };
     }
+    if (creating && mode === "front") throw Error("新会话没有待发队列");
     const snapshot = creating ? [] : await recent(id);
+    if (mode === "front") {
+      if ((snapshot.at(-1)?.id || "") !== revision ||
+          (!unfinished(snapshot.at(-1)) && !(await desktopQueue(id)).length))
+        throw Error("原队列已变化，草稿已保留");
+      return await enqueueDesktop(id, input, true);
+    }
     if (!creating) {
       if (
         mode === "queue" &&
@@ -650,6 +771,7 @@ async function handle({
     if (creating) {
       appendFileSync("mobile.ids", key + "\n", { mode: 0o600 });
       owned.add(key);
+      projects.set(key,t.thread.cwd);
       known.set(key, text.slice(0, 70));
       if (selected) saveEffort(key, selected);
     } else {
@@ -676,6 +798,7 @@ async function handle({
     locks.delete(id);
   }
 }
+import { assets, sendRead } from "./delivery.mjs";
 const files = {
   "/": ["text/html", "index.html"],
   "/app.js": ["text/javascript", "app.js"],
@@ -683,29 +806,37 @@ const files = {
   "/icons.js": ["text/javascript", "icons.js"],
   "/icon.png": ["image/png", "icon.png"],
 };
+const routes = assets(files,links);
 http
   .createServer(async (req, res) => {
     const peer = req.socket.remoteAddress;
     res.setHeader("Cache-Control", "no-store");
+    if(req.method==="GET" && /^\/download\/[a-f0-9-]{36}$/.test(req.url)) {
+      if(![phone,address].includes(peer) || req.headers.host!==host ||
+        (req.headers.origin && !["http://"+host].includes(req.headers.origin))) return res.writeHead(403).end();
+      res.setHeader("X-Content-Type-Options","nosniff");
+      return downloadFile(req,res);
+    }
     res.setHeader(
       "Content-Security-Policy",
-      "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+      "default-src 'self'; connect-src 'self' " + links.windows + "; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
     );
     res.setHeader("X-Content-Type-Options", "nosniff");
     if (
       ![phone, address].includes(peer) ||
       req.headers.host !== host ||
       (req.headers.origin && req.headers.origin !== "http://" + host) ||
-      req.headers["sec-fetch-site"] === "cross-site"
+      (req.headers["sec-fetch-site"] === "cross-site" && !shellNavigation(req))
     )
       return res.writeHead(403).end();
-    if (req.method === "GET" && Object.hasOwn(files, req.url)) {
-      const [mime, file] = files[req.url];
-      return res
-        .writeHead(200, { "Content-Type": mime })
-        .end(readFileSync(file));
-    }
-    if (req.method === "GET" && req.url === "/events") {
+    if (req.method === "GET" && routes.has(req.url))
+      return routes.get(req.url)(req, res);
+    const watch = /^\/events\/([a-f0-9-]{36})$/.exec(req.url)?.[1];
+    if (req.method === "GET" && (req.url === "/events" || watch)) {
+      if (watch) {
+        res.watch = watch;
+        res.update = subscribe(res, watch, id => handle({action:"read", id}));
+      }
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       res.write(": ready\n\n");
       clients.add(res);
@@ -755,9 +886,11 @@ http
             receipts.get(ticket) || { error: "回执已过期，请核对手机会话" },
           ),
         );
+      } else if (data.action === "list" || data.action === "read" || data.action === "history") {
+        sendRead(req, res, await handle(data));
       } else res.end(JSON.stringify(await handle(data)));
     } catch (e) {
       res.end(JSON.stringify({ error: e.message.slice(0, 450) }));
     }
   })
-  .listen(port, address, () => console.log("PocketCodex ready on http://" + host));
+  .listen(port, address);

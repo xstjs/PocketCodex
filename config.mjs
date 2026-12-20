@@ -17,5 +17,14 @@ export function readConfig(env = process.env) {
   const usage = env.POCKET_USAGE_URL ? new URL(env.POCKET_USAGE_URL) : null;
   if (usage && (!["http:", "https:"].includes(usage.protocol) || usage.username || usage.password))
     throw Error("请使用不带凭据的 HTTP(S) 用量页地址");
-  return { address, phone, port, cwd, cli: env.POCKET_CODEX || "codex", usage: usage?.href };
+  function link(value, originOnly=false) {
+    if (!value) return "";
+    const u=new URL(value);
+    if (!["http:","https:"].includes(u.protocol)||u.username||u.password||
+        (originOnly && u.href!==u.origin+"/")) throw Error("Invalid Pocket URL");
+    return originOnly ? u.origin : u.href;
+  }
+  const links = {windows:link(env.POCKET_WINDOWS_ORIGIN,true),relay:link(env.POCKET_RELAY_ORIGIN,true),
+    training:link(env.POCKET_TRAINING_URL),usage:usage?.href,mac:"http://"+address+":"+port};
+  return { links, address, phone, port, cwd, cli: env.POCKET_CODEX || "codex", usage: usage?.href };
 }

@@ -30,6 +30,9 @@
         <i data-lucide="square-pen"></i>
       </button>
     </header>
+    <div class="devices" role="group" aria-label="选择执行设备">
+      <button id="macDevice">Mac</button><button id="winDevice">Windows</button>
+    </div>
     <aside id="error" role="alert"></aside>
     <main id="home">
       <h1>会话</h1>
@@ -40,7 +43,8 @@
       <nav>
         <button class="chosen">全部</button><button>手机</button
         ><button>进行中</button>
-        <a id="usage" hidden target="_blank" rel="noopener noreferrer">用量</a>
+        <a id="usageLink" hidden target="_blank" rel="noopener noreferrer">用量</a>
+        <a id="trainingLink" hidden target="_blank" rel="noopener noreferrer">训练</a>
       </nav>
       <section id="rows"></section>
       <button id="more" hidden>加载更多</button>

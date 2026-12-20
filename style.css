@@ -345,3 +345,31 @@ form {
     gap: 4px;
   }
 }
+
+.devices{display:flex;padding:3px;background:#829d9326;border-radius:13px;flex:none;margin:4px 0 8px}
+.devices button{flex:1;min-height:36px;border-radius:10px;font-size:14px;font-weight:600}
+.devices button[aria-pressed=true]{background:#176451;color:white}
+.delivery{display:block;margin:10px 0 3px;padding:10px 14px;border-radius:14px;background:#17846110;border:1px solid #17846140;color:inherit;text-decoration:none;overflow-wrap:anywhere;white-space:normal}
+.delivery strong,.delivery small{display:block}
+.delivery small{margin-top:3px;color:#168761;font-weight:600}
+
+
+
+nav {gap:clamp(8px,3vw,16px);flex-wrap:wrap}
+nav a+a {margin-left:0}
+
+.pocket-controls{display:flex;gap:6px;flex-wrap:wrap;padding:0 0 6px}
+.pocket-controls button,.pocket-goal button{font-size:14px;font-weight:600;border-radius:12px;padding:0 12px;color:#11654f;background:#e8f3ed;min-height:40px}
+.pocket-controls button[aria-pressed=true],.pocket-controls button:last-child{color:white;background:#11654f}
+.pocket-goal{width:min(92vw,420px);max-height:80dvh;overflow:auto;border:0;border-radius:18px;color:#182924;padding:20px}
+.pocket-goal::backdrop{background:#09201d66}
+.pocket-goal p{max-height:30dvh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.pocket-goal small{display:block;margin:10px 0;color:#51655e}
+.pocket-goal textarea{display:block;width:100%;border:1px solid #cddcd5;border-radius:12px;padding:10px;margin-top:12px;max-height:30dvh}
+.pocket-goal button{display:inline-flex;margin:4px}
+.goal-error{color:#99372c;font-size:14px}
+
+#chat {overflow-anchor:none}
+.load-older,.to-latest {margin:0 auto 14px;padding:0 16px;border-radius:18px;font-size:14px;color:#12654e;background:#e9f4ee;font-weight:600}
+.to-latest {flex:none;min-height:36px;margin:2px auto}
+.load-older:disabled {opacity:.75;background:none}

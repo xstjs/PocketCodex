@@ -1,6 +1,60 @@
 const ui = Object.fromEntries(
   [...document.querySelectorAll("[id]")].map((e) => [e.id, e]),
 );
+const macOrigin = pocketLinks.mac;
+const relayOrigin = pocketLinks.relay;
+if (location.origin === macOrigin && location.hash === "#windows") {
+  sessionStorage.setItem("device","windows");
+  sessionStorage.setItem("backToRelay","1");
+  history.replaceState(null,"","/");
+}
+if ([macOrigin,relayOrigin].includes(location.origin) && location.hash === "#mac") {
+  sessionStorage.setItem("device","mac");
+  history.replaceState(null,"","/");
+}
+// Recover tabs opened before the relay-origin switch was introduced.
+if (location.origin === relayOrigin && sessionStorage.getItem("device") === "windows") {
+  sessionStorage.setItem("device","mac");
+  location.replace(macOrigin + "/#windows");
+}
+if(!pocketLinks.windows){ui.winDevice.hidden=true;sessionStorage.removeItem("device")}
+const windowsMode = location.origin === pocketLinks.windows || sessionStorage.getItem("device") === "windows";
+const endpoint = windowsMode ? pocketLinks.windows : "";
+const nativeWindows = location.origin === pocketLinks.windows;
+let canStream = !windowsMode || nativeWindows;
+const prefix = windowsMode ? "windows:" : "";
+const device = windowsMode ? "Windows" : "Mac";
+ui.model.textContent = "连接 " + device + " 中…";
+for(const name of ["training","usage"]) if(pocketLinks[name]){const a=ui[name+"Link"];a.href=pocketLinks[name];a.hidden=false}
+for (const [button,win] of [[ui.macDevice,false],[ui.winDevice,true]]) {
+  button.setAttribute("aria-pressed", String(win === windowsMode));
+  button.onclick = () => {
+    if (win === windowsMode) return;
+    if (saving || sending) return alert("请等当前提交完成后再切换");
+    if ([...filesByChat.values()].some(files => files.length) &&
+        !confirm("切换将清除尚未发送的附件，保留文字草稿。继续吗？")) return;
+    if (id !== null) drafts.set(id,ui.input.value);
+    sessionStorage.setItem(prefix+"drafts",JSON.stringify([...drafts].filter(([key,v])=>key!==null && v)));
+    sessionStorage.setItem(prefix+"screen",JSON.stringify(id));
+    if (!win && nativeWindows) {
+      location.assign(macOrigin + "/#mac");
+      return;
+    }
+    if (win && location.origin === relayOrigin) {
+      sessionStorage.setItem("device","mac");
+      location.assign(macOrigin + "/#windows");
+      return;
+    }
+    if (!win && location.origin === macOrigin && sessionStorage.getItem("backToRelay")) {
+      sessionStorage.removeItem("backToRelay");
+      sessionStorage.setItem("device","mac");
+      location.assign(relayOrigin + "/#mac");
+      return;
+    }
+    sessionStorage.setItem("device",win?"windows":"mac");
+    location.reload();
+  };
+}
 let rows = [],
   cursor,
   id = null,
@@ -10,7 +64,7 @@ let rows = [],
   dirty = false,
   busy = false,
   sending = false;
-const drafts = new Map(),
+const drafts = new Map(JSON.parse(sessionStorage.getItem(prefix+"drafts") || "[]")),
   filesByChat = new Map();
 let targetTurn = null;
 function selectedFiles() {
@@ -90,7 +144,7 @@ async function uploadFiles() {
   for (const [index, f] of files.entries()) {
     if (f.token) continue;
     ui.progress.textContent = "正在上传 " + (index + 1) + " / " + files.length;
-    const res = await fetch("/upload", {
+    const res = await fetch(endpoint + "/upload", {
       method: "POST",
       headers: { "X-Pocket": "1", "X-File-Name": encodeURIComponent(f.name) },
       body: f.file,
@@ -103,7 +157,94 @@ async function uploadFiles() {
   }
   return files.map(({ token, name }) => ({ token, name }));
 }
+const controls = el("div","","pocket-controls");
+const forever = el("button","∞ 持续");
+const goalButton = el("button","Goal");
+const firstButton = el("button","插队");
+const goalState = {active:"进行中",paused:"已暂停",blocked:"受阻",complete:"已完成",usageLimited:"用量受限",budgetLimited:"预算受限"};
+let controlPending = false, goalView, previousEffort = "", inheritedEffort = "";
+controls.hidden = true;
+ui.effortBar.after(controls);
+for (const button of [forever,goalButton,firstButton]) {
+  button.type="button"; controls.append(button);
+}
+function drawControls(r) {
+  controls.hidden = !r.efforts;
+  if (!r.efforts) return;
+  inheritedEffort = r.currentEffort || r.defaultEffort || "";
+  forever.hidden = !r.efforts.includes("persistent");
+  forever.setAttribute("aria-pressed", String((ui.effort.value || inheritedEffort) === "persistent"));
+  goalView = r.goal;
+  goalButton.hidden = !id || !r.controls;
+  goalButton.textContent = r.goal ? "Goal · " + (goalState[r.goal.status] || r.goal.status) : "＋ Goal";
+  goalButton.disabled = controlPending || r.goal === undefined;
+  firstButton.hidden = !r.controls || !r.busy || (!r.desktop && !r.canStop);
+  firstButton.disabled = controlPending;
+  ui.steer.textContent="插话";
+  ui.stop.title="中断当前轮，保留待发消息";
+}
+forever.onclick = async () => {
+  if (sending || saving || controlPending) return;
+  const old = ui.effort.value;
+  const on = (old || inheritedEffort) === "persistent";
+  if (!on) previousEffort = old;
+  const normal = previousEffort || (inheritedEffort === "persistent" ? "high" : "");
+  ui.effort.value = on ? normal : "persistent";
+  if (id) await ui.effort.onchange();
+  forever.setAttribute("aria-pressed", String((ui.effort.value || inheritedEffort) === "persistent"));
+};
+firstButton.onclick = () => submitMessage("front");
+goalButton.onclick = async () => {
+  if (!id || controlPending || sending || saving || goalView === undefined) return;
+  const key = id, g = goalView;
+  const dialog = el("dialog","","pocket-goal");
+  const heading = el("strong",g ? "Goal · "+goalState[g.status] : "创建 Goal");
+  const cancel = el("button","关闭");
+  cancel.onclick = () => dialog.close();
+  dialog.append(heading);
+  const field=el("textarea","");
+  if (g) {
+    dialog.append(el("p",g.objective),el("small","已用 "+g.tokensUsed+" tokens"+(g.tokenBudget==null?"":" / "+g.tokenBudget)));
+  } else {
+    field.placeholder="输入目标和完成标准"; field.rows=5; field.maxLength=4000;
+    dialog.append(field);
+  }
+  dialog.append(el("small","激活目标可能持续消耗额度。暂停 Goal 不会打断当前轮。"));
+  const error = el("div","","goal-error");
+  dialog.append(error);
+  function action(label,operation) {
+    const button=el("button",label);
+    button.onclick=async()=>{
+      if (key!==id || controlPending || sending || saving) return;
+      if (!g && !field.value.trim()) { error.textContent="请填写目标"; return; }
+      if (operation==="clear" && !confirm("清除此 Goal？对话内容会保留。")) return;
+      controlPending=true;
+      for(const b of dialog.querySelectorAll("button")) b.disabled=true;
+      try {
+        const answer=await api("goal",{token:g?.key||"",operation,objective:g?undefined:field.value.trim()});
+        if(answer) { dialog.close(); if(id===key) read(); }
+        else error.textContent=ui.error.textContent || "操作未确认，请刷新核对";
+      } finally {
+        controlPending=false;
+        for(const b of dialog.querySelectorAll("button")) b.disabled=false;
+        goalButton.disabled=goalView===undefined;
+      }
+    };
+    dialog.append(button);
+  }
+  if (!g) action("创建并激活","create");
+  else {
+    if (g.status==="active") action("暂停目标","pause");
+    if (["paused","blocked"].includes(g.status)) action("恢复目标","resume");
+    if (g.status!=="complete") action("标记完成","complete");
+    if (["paused","complete","blocked"].includes(g.status)) action("清除目标","clear");
+  }
+  dialog.append(cancel);
+  dialog.onclose=()=>dialog.remove();
+  document.body.append(dialog);dialog.showModal();
+};
 function showQueue(r) {
+  drawControls(r);
   targetTurn = r.targetTurn;
   ui.steer.hidden = !r.canStop;
   ui.send.hidden = false;
@@ -123,6 +264,18 @@ function showQueue(r) {
   for (const [i, q] of (r.pending || []).entries()) {
     const row = el("div", "");
     row.append(el("span", "待发 " + (i + 1) + " · " + q.text));
+    if (i > 0 && r.controls) {
+      const promote = el("button","置顶");
+      promote.type = "button";
+      const key = id;
+      promote.onclick = async () => {
+        if (key !== id || controlPending || sending || saving) return;
+        controlPending = true;
+        try { await api("promote",{queueKey:q.key}); }
+        finally { controlPending = false; if (key === id) read(); }
+      };
+      row.append(promote);
+    }
     if (q.removable)
       row.append(
         removeButton("撤回排队消息", async () => {
@@ -131,8 +284,9 @@ function showQueue(r) {
       );
     ui.outbox.append(row);
   }
-  ui.queueNotice.textContent =
-    r.queueError || (r.desktop ? "本轮由桌面处理，沿用桌面思考强度和速度" : "");
+  ui.queueNotice.textContent = r.queueError || (r.desktop
+    ? "桌面接管中 · 插队在当前轮结束后执行，强度沿用桌面设置"
+    : r.busy ? "插话补充本轮 · 插队优先下一轮 · 中断保留队列" : "");
   ui.queueNotice.hidden = !ui.queueNotice.textContent;
   icons();
 }
@@ -145,7 +299,7 @@ const effortNames = {
   xhigh: "超高",
   max: "最高",
   ultra: "最高＋自动委派",
-  persistent: "持续工作",
+  persistent: "∞ 持续工作",
 };
 const effortName = (value) => effortNames[value] || value || "未指定";
 let saving = false,
@@ -165,13 +319,18 @@ function showEffort(r) {
   ui.effortBar.hidden = !names.length;
   ui.effort.value = lastChoice = r.choice || "";
   ui.effort.disabled = sending;
+  drawControls(r);
   ui.effortStatus.textContent =
     (r.currentEffort ? (r.busy ? "当前" : "最近") : "默认") +
     " · " +
     effortName(r.currentEffort || r.defaultEffort);
 }
 ui.effort.onchange = async () => {
-  if (!id || saving || sending) return;
+  if (!id) {
+    forever.setAttribute("aria-pressed",String((ui.effort.value || inheritedEffort)==="persistent"));
+    return;
+  }
+  if (saving || sending) return;
   const choice = ui.effort.value;
   ui.effortStatus.textContent = "保存中…";
   saving = ui.effort.disabled = ui.send.disabled = true;
@@ -179,6 +338,7 @@ ui.effort.onchange = async () => {
   const result = await api("effort", { choice });
   if (result) lastChoice = result.choice;
   ui.effort.value = lastChoice;
+  forever.setAttribute("aria-pressed",String((lastChoice || inheritedEffort)==="persistent"));
   saving = ui.effort.disabled = false;
   ui.send.disabled = revision === undefined;
   ui.effortStatus.textContent = result ? "下条生效" : "保存失败";
@@ -190,11 +350,11 @@ ui.effort.onchange = async () => {
 };
 function rememberChat(key) {
   if (key) {
-    sessionStorage.setItem("last", key);
-    localStorage.setItem("last", key);
+    sessionStorage.setItem(prefix+"last", key);
+    localStorage.setItem(prefix+"last", key);
   } else {
-    sessionStorage.removeItem("last");
-    localStorage.removeItem("last");
+    sessionStorage.removeItem(prefix+"last");
+    localStorage.removeItem(prefix+"last");
   }
 }
 function el(tag, text, cls = "") {
@@ -203,21 +363,54 @@ function el(tag, text, cls = "") {
   e.className = cls;
   return e;
 }
+let windowsFeedDown = false, windowsUnavailable = false, retryingWindows = false;
+const connectionNote = el("div","","queueNotice");
+connectionNote.hidden = true;
+
+ui.error.after(connectionNote);
+function windowsNote() {
+  if (!windowsMode) return;
+  connectionNote.hidden = !(windowsFeedDown || windowsUnavailable);
+  connectionNote.replaceChildren();
+  if (connectionNote.hidden) return;
+  const note = el("small", windowsUnavailable ? "无法读取 Windows · 检查手机 Tailscale 连接" : "Windows 推送重连中 · 定时刷新已开启");
+  connectionNote.append(note);
+  if (windowsUnavailable) {
+    const direct = el("a",location.origin===relayOrigin ? "用原入口连接 Windows" : "直接打开 Windows Pocket");
+    direct.href = location.origin===relayOrigin ? macOrigin+"/#windows" : endpoint+"/";
+    direct.target="_blank";
+    direct.rel="noopener noreferrer";
+    connectionNote.append(direct);
+  }
+}
 async function api(action, data = {}) {
+  const probe = windowsMode && ["read","list","peek"].includes(action);
+  let reached = false;
   try {
-    const r = await fetch("/api", {
+    const r = await fetch(endpoint + "/api", {
       signal: AbortSignal.timeout(14000),
       method: "POST",
       headers: { "X-Pocket": "1", "Content-Type": "application/json" },
       body: JSON.stringify({ action, id, ...data }),
     });
-    if (!r.ok) throw Error("连接失败，请检查 Tailscale");
+    if (!r.ok) throw Error("连接失败，HTTP "+r.status);
+    if (probe) { reached=true; windowsUnavailable=false; windowsNote(); }
     const result = await r.json();
     if (result.error) throw Error(result.error);
-    ui.error.textContent = "";
+    if (windowsMode && !canStream && result.viewStream === true) {
+      canStream = true;
+      watchScreen();
+    }
+    if (action !== "history") ui.error.textContent = "";
     return result;
   } catch (e) {
-    ui.error.textContent = e.message;
+    if (action === "history") return null;
+    if (probe && !reached) {
+      windowsUnavailable = true;
+      windowsNote();
+      return null;
+    }
+    ui.error.textContent = windowsMode && e instanceof TypeError ? "Windows 未连接，请检查Windows上的 Pocket 更新和 Tailscale，再点刷新" : e.message;
     return null;
   }
 }
@@ -225,8 +418,6 @@ async function list(more = false) {
   const r = await api("list", { cursor: more ? cursor : null });
   if (!r) return;
   ui.model.textContent = r.model + (r.fast ? " · Fast" : "");
-  ui.usage.hidden = !r.usage;
-  if (r.usage) ui.usage.href = r.usage;
   rows = [
     ...new Map(
       (more ? rows.concat(r.rows) : r.rows).map((t) => [t.id, t]),
@@ -254,7 +445,7 @@ function render() {
       el("b", t.title),
       el(
         "small",
-        t.project + (t.waiting ? " · 等待审批" : t.busy ? " · 运行中" : ""),
+        t.project + (t.goalStatus==="active"?" · Goal 进行中":t.goalStatus==="paused"?" · Goal 已暂停":"") + (t.waiting ? " · 等待审批" : t.busy ? " · 运行中" : ""),
       ),
     );
     row.append(
@@ -276,12 +467,14 @@ function render() {
   icons();
 }
 function openChat(next, title) {
-  if (sending || saving) return;
+  if (sending || saving || controlPending) return;
   const version = ++effortVersion;
   ui.effortBar.hidden = true;
   ui.effort.value = lastChoice = "";
   drafts.set(id, ui.input.value);
+  previousEffort = "";
   id = next;
+  watchScreen();
   showFiles();
   showQueue({ busy: false });
   busy = false;
@@ -291,14 +484,14 @@ function openChat(next, title) {
   ui.input.value = drafts.get(id) || "";
   ui.logo.hidden = ui.home.hidden = id !== null;
   ui.back.hidden = ui.chat.hidden = ui.foot.hidden = id === null;
-  ui.chat.replaceChildren();
+  resetTimeline();
   ui.approval.replaceChildren();
-  ui.progress.textContent = id ? "加载中…" : "新会话";
+  ui.progress.textContent = id ? "加载中…" : "新会话 · " + device;
   ui.send.disabled = !!id;
   ui.send.hidden = false;
   ui.stop.hidden = true;
   if (id === null) list();
-  else if (id) read();
+  else if (id) { if (!watching) read(); }
   else {
     ui.input.focus();
     api("options").then((r) => {
@@ -352,10 +545,118 @@ async function read() {
   reading = false;
   if (dirty) {
     dirty = false;
-    setTimeout(read, 180);
+    setTimeout(read, key === id ? 80 : 0);
   }
   if (!r || key !== id || sending || saving || version !== effortVersion)
     return;
+  paintView(r);
+}
+let timeline = null;
+const latestButton = el("button","↓ 回到最新","to-latest");
+latestButton.type = "button";
+latestButton.hidden = true;
+ui.chat.after(latestButton);
+latestButton.onclick = () => { ui.chat.scrollTop = ui.chat.scrollHeight; };
+function resetTimeline() {
+  timeline = null;
+  latestButton.hidden = true;
+  ui.chat.replaceChildren();
+}
+function startTimeline() {
+  const more = el("button","加载更早的 20 轮","load-older");
+  more.type = "button";
+  const past = el("div","","past-turns"), live = el("div","","live-turns");
+  const state = {more,past,live,seen:new Set(),liveIds:[],cursor:null,loading:false,expanded:false,previous:0};
+  timeline = state;
+  more.onclick = () => loadEarlier(state);
+  ui.chat.replaceChildren(more,past,live);
+  return state;
+}
+function moreLabel(state) {
+  state.more.hidden = !state.cursor && !state.expanded;
+  state.more.disabled = state.loading || !state.cursor;
+  state.more.textContent = state.loading ? "加载中…" : state.failed ? "加载失败，点此重试" : state.cursor ? "加载更早的 20 轮" : "已到最早一轮";
+}
+ui.chat.addEventListener("scroll", () => {
+  const state = timeline, box = ui.chat;
+  if (!state) return;
+  latestButton.hidden = box.scrollHeight - box.scrollTop - box.clientHeight < 300;
+  const top = Math.max(0,box.scrollTop);
+  if (top < 170 && top < state.previous && !state.failed) loadEarlier(state);
+  state.previous = top;
+}, {passive:true});
+async function loadEarlier(state) {
+  if (!id || state !== timeline || state.loading || !state.cursor) return;
+  const key = id, cursor = state.cursor;
+  state.loading = state.expanded = true;
+  state.failed = false;
+  moreLabel(state);
+  const page = await api("history",{cursor,id:key});
+  if (state !== timeline || id !== key) return;
+  state.loading = false;
+  if (!page || !Array.isArray(page.messages) || !Array.isArray(page.turnIds) || page.historyCursor === cursor) {
+    state.failed = true;
+    moreLabel(state);
+    state.more.textContent = "加载失败，点此重试";
+    return;
+  }
+  const box = ui.chat;
+  const anchor = state.past.firstElementChild || state.live;
+  const before = anchor.getBoundingClientRect().top;
+  const visible = {has: turn => state.seen.has(turn) || state.liveIds.includes(turn)};
+  const batch = document.createDocumentFragment();
+  for (const m of page.messages) {
+    if (!visible.has(m.turnId)) batch.append(messageNode(m));
+  }
+  for (const turn of page.turnIds) if (!visible.has(turn)) state.seen.add(turn);
+  state.cursor = page.historyCursor;
+  state.past.prepend(batch);
+  moreLabel(state);
+  box.scrollTop += anchor.getBoundingClientRect().top - before;
+  state.previous = box.scrollTop;
+}
+function paintTimeline(view,nodes) {
+  const s = timeline || startTimeline();
+  const ids = view.turnIds || [];
+  if (s.expanded && s.liveIds.length && ids.length && !ids.some(t => s.liveIds.includes(t))) {
+    // A long disconnect can leave a gap larger than the entire live window.
+    // Start a new contiguous page chain instead of hiding missing turns.
+    s.expanded = false;
+    s.failed = false;
+    s.seen.clear();
+    s.past.replaceChildren();
+    if (s.loading) { resetTimeline(); return paintTimeline(view,nodes); }
+  }
+  if (!s.expanded) s.cursor = view.historyCursor;
+  else if (s.liveIds.length && ids.length && !ids.includes(s.liveIds[0])) {
+    // Archive only turns that rolled out of the live window.
+    const old = [...s.live.children];
+    for (const node of old) {
+      const turn = node.dataset.turnId;
+      if (turn && !ids.includes(turn) && !s.seen.has(turn)) s.past.append(node);
+    }
+    for (const turn of s.liveIds) if (!ids.includes(turn)) s.seen.add(turn);
+  }
+  s.liveIds = ids;
+  moreLabel(s);
+  s.live.replaceChildren(...nodes);
+}
+function messageNode(m) {
+    const article=el("article",m.text,m.user?"user":"assistant");
+    for(const f of m.files || []) {
+      if(!/^[a-f0-9-]{36}$/.test(f.ticket)) continue;
+      const link=el("a","","delivery");
+      link.href=endpoint+"/download/"+f.ticket;
+      link.download=f.name;
+      link.referrerPolicy="no-referrer";
+      const size=f.size<1024?f.size+" B":f.size<1048576?Math.ceil(f.size/1024)+" KB":(f.size/1048576).toFixed(1)+" MB";
+      link.append(el("strong",f.relative),el("small","↓ 下载文件 · "+size+" · "+device));
+      article.append(link);
+    }
+  if (m.turnId) article.dataset.turnId = m.turnId;
+  return article;
+}
+function paintView(r) {
   showEffort(r);
   revision = r.revision;
   if (r.title) ui.title.textContent = r.title;
@@ -370,12 +671,10 @@ async function read() {
         : "");
   const box = ui.chat,
     follow = box.scrollHeight - box.scrollTop - box.clientHeight < 100;
-  const nodes = r.messages.map((m) =>
-    el("article", m.text, m.user ? "user" : "assistant"),
-  );
+  const nodes = r.messages.map(messageNode);
   const panel = activityPanel(r);
   if (panel) nodes.splice(r.insertAt, 0, panel);
-  box.replaceChildren(...nodes);
+  paintTimeline(r,nodes);
   ui.send.disabled = sending;
   busy = r.busy;
   showQueue(r);
@@ -411,12 +710,12 @@ async function submitMessage(mode) {
   const message = ui.input.value.trim();
   if (
     (!message && !selectedFiles().length) ||
-    sending ||
+    sending || controlPending ||
     saving ||
     ui.send.disabled
   )
     return;
-  const turn = targetTurn;
+  const turn = targetTurn, originalRevision=revision;
   ui.input.readOnly = ui.steer.disabled = ui.attach.disabled = true;
   sending = ui.effort.disabled = ui.send.disabled = true;
   effortVersion++;
@@ -440,7 +739,7 @@ async function submitMessage(mode) {
     return;
   }
   sessionStorage.setItem(
-    "pending",
+    prefix+"pending",
     JSON.stringify({ ticket, id, message, choice, files }),
   );
   ui.progress.textContent = "发送中…";
@@ -450,7 +749,7 @@ async function submitMessage(mode) {
     mode,
     targetTurn: turn,
     attachments: files.map((f) => f.token),
-    revision,
+    revision:originalRevision,
     ticket,
     create: id === "",
     choice,
@@ -461,15 +760,15 @@ async function submitMessage(mode) {
 async function checkReceipt(ticket, r, message) {
   for (let i = 0; r?.pending && i < 120; i++) {
     ui.progress.textContent = id
-      ? "Mac 已收到 · 正在续接原对话"
-      : "Mac 已收到 · 正在创建对话";
+      ? device + " 已收到 · 正在续接原对话"
+      : device + " 已收到 · 正在创建对话";
     await new Promise((resolve) => setTimeout(resolve, 500));
     r = await api("receipt", { ticket });
   }
   ui.steer.disabled = ui.attach.disabled = ui.input.readOnly = false;
   sending = ui.effort.disabled = false;
   if (!r || r.pending || !r.id || (id && r.id !== id)) {
-    if (!r?.pending) sessionStorage.removeItem("pending");
+    if (!r?.pending) sessionStorage.removeItem(prefix+"pending");
     ui.send.disabled = !!id && revision === undefined;
     ui.progress.textContent = "发送未确认，请先核对对话记录";
     return;
@@ -484,23 +783,30 @@ async function checkReceipt(ticket, r, message) {
   for (const f of selectedFiles()) if (f.url) URL.revokeObjectURL(f.url);
   filesByChat.delete(id);
   showFiles();
-  sessionStorage.removeItem("pending");
+  sessionStorage.removeItem(prefix+"pending");
   drafts.delete(id);
   id = r.id;
+  watchScreen();
   rememberChat(id);
+  if(r.notice)alert(r.notice);
   ui.progress.textContent = r.queued
     ? "已排队"
     : r.steered
       ? "已补充到当前回复"
-      : "Mac 已收到";
+      : device + " 已收到";
   ui.input.value = "";
-  if (!r.queued) ui.chat.append(el("article", display, "user"));
+  if (!r.queued) (timeline?.live || ui.chat).append(el("article", display, "user"));
   ui.chat.scrollTop = ui.chat.scrollHeight;
   read();
 }
 ui.stop.onclick = async () => {
-  await api("stop", { targetTurn });
-  read();
+  if(!targetTurn||ui.stop.disabled)return;
+  const key=id;
+  ui.stop.disabled=true;
+  try{
+    const result=await api("stop",{targetTurn});
+    if(key===id&&!result)alert(ui.error.textContent||"未确认打断，请刷新");
+  }finally{ui.stop.disabled=false;if(key===id)read()}
 };
 ui.back.onclick = () => openChat(null, "Codex Pocket");
 ui.create.onclick = () => openChat("", "新会话");
@@ -517,26 +823,60 @@ document.querySelectorAll("nav button").forEach(
 );
 const refresh = () => (id === null ? list() : read());
 ui.reload.onclick = refresh;
-let timer;
-const events = new EventSource("/events");
-events.onmessage = (e) => {
-  if (!timer && (id === null || e.data === id))
-    timer = setTimeout(
-      () => {
-        timer = null;
-        refresh();
-      },
-      id ? 250 : 1600,
-    );
-};
-events.onopen = refresh;
-events.onerror = () => (ui.error.textContent = "连接中断，正在重连…");
+let timer, events, watching, fallbackTimer, lastPush = 0;
+function watchScreen() {
+  const key = canStream && id || "";
+  if (events && watching === key && events.readyState !== 2) return;
+  watching = key;
+  events?.close();
+  clearTimeout(timer);
+  clearTimeout(fallbackTimer);
+  timer = null;
+  lastPush = 0;
+  const stream = events = new EventSource(endpoint + "/events" + (key ? "/" + key : ""));
+  if (key) {
+    fallbackTimer = setTimeout(() => {
+      if (stream === events && !lastPush && !sending && !saving) read();
+    }, 2200);
+    stream.addEventListener("view", (e) => {
+      if (stream !== events || id !== key || sending || saving || reading || document.hidden) return;
+      const view = JSON.parse(e.data);
+      if (!view.messages) return;
+      clearTimeout(fallbackTimer);
+      lastPush = Date.now();
+      ui.error.textContent = "";
+      paintView(view);
+    });
+    stream.addEventListener("retryread", () => {
+      if (stream === events && !sending && !saving && !document.hidden) read();
+    });
+  }
+  stream.onmessage = (e) => {
+    if (stream === events && !timer && (id === null || e.data === id))
+      timer = setTimeout(() => { timer = null; refresh(); }, id ? 250 : 1600);
+  };
+  let connectedOnce = false;
+  stream.onopen = () => {
+    if (windowsMode) { windowsFeedDown=false; windowsNote(); }
+    if (!key && (connectedOnce || ui.error.textContent)) refresh();
+    connectedOnce = true;
+  };
+  stream.onerror = () => {
+    if (stream !== events) return;
+    if (windowsMode) { windowsFeedDown=true; windowsNote(); return; }
+    ui.error.textContent = device + " 连接中断，请检查服务后刷新";
+  };
+}
 document.onvisibilitychange = () => {
-  if (!document.hidden) refresh();
+  if (!document.hidden) { watchScreen(); refresh(); }
 };
 icons();
-const pending = sessionStorage.getItem("pending");
-const last = sessionStorage.getItem("last") || localStorage.getItem("last");
+const pending = sessionStorage.getItem(prefix+"pending");
+const last = sessionStorage.getItem(prefix+"last") || localStorage.getItem(prefix+"last");
+const screenKey = prefix+"screen";
+const resumeScreen = sessionStorage.getItem(screenKey);
+sessionStorage.removeItem(screenKey);
+sessionStorage.removeItem(prefix+"drafts");
 if (pending) {
   const {
     ticket,
@@ -554,16 +894,30 @@ if (pending) {
   }
   sending = ui.send.disabled = ui.input.readOnly = true;
   api("receipt", { ticket }).then((r) => checkReceipt(ticket, r, message));
+} else if (resumeScreen !== null) {
+  const target = JSON.parse(resumeScreen);
+  if (target === null) list();
+  else openChat(target,target ? "正在恢复对话" : "新会话");
 } else if (last) openChat(last, "正在恢复对话");
 else list();
+watchScreen();
+if (windowsMode) setInterval(async () => {
+  if (document.hidden || sending || saving || reading || checking || retryingWindows ||
+      !(windowsUnavailable || windowsFeedDown) || id === "") return;
+  if (events?.readyState === 2) watchScreen();
+  if (!windowsUnavailable && busy && id) return;
+  retryingWindows = true;
+  try { await refresh(); } finally { retryingWindows = false; }
+},5000);
 let checking = false;
 setInterval(async () => {
-  if (document.hidden || !id || sending || reading || checking) return;
-  if (busy) return read();
+  if (document.hidden || !id || sending || reading || checking || retryingWindows || windowsUnavailable) return;
+  if (watching && Date.now() - lastPush < 3000 && busy && !ui.error.textContent) return;
+  if (busy || (watching && (!revision || ui.error.textContent))) return read();
   if (!revision || ui.error.textContent) return;
   const key = id;
   checking = true;
-  const r = await api("peek", { revision });
+  const r = await api("peek", { revision, token:goalView?.key });
   checking = false;
   if (key === id && r?.changed && !sending) read();
 }, 1800);
